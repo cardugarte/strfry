@@ -150,6 +150,9 @@ seed_cache() { # file epoch key...
   } >"$f"
 }
 now() { date +%s; }
+# Matching-line count with plain grep (the runtime image has no ripgrep):
+# prints 0 for no match and for a missing file.
+count() { _n=$(grep -c -- "$1" "$2" 2>/dev/null) || true; echo "${_n:-0}"; }
 sorted() { jq -nc '$ARGS.positional | sort' --args "$@"; }
 cache_keys() { tail -n +2 "$cache" 2>/dev/null | jq -c 'sort' 2>/dev/null || true; }
 cache_has() { tail -n +2 "$cache" 2>/dev/null | jq -e --arg k "$1" 'index($k) != null' >/dev/null 2>&1; }
@@ -454,7 +457,7 @@ for code in 500 401 404 204 302; do
   printf '%s/rows' "$stub" >"$stub_dir/raw.location"
   refresh_keeps "HTTP $code with a valid-looking body keeps the last good list" "$stub/raw"
 done
-eq "no redirect was followed" "$(rg -c '^/rows' "$stub_dir/log" || echo 0)" "0"
+eq "no redirect was followed" "$(count '^/rows' "$stub_dir/log")" "0"
 
 stub_reset
 refresh_keeps "an oversized body (Content-Length) is refused" "$stub/big"
@@ -469,8 +472,8 @@ gen_rows 2500
 rm -f "$cache"
 want_refresh "paging: 2500 rows behind a 1000-row cap" "$stub/rows?select=pubkey"
 eq "paging: every row arrived" "$(tail -n +2 "$cache" | jq 'length')" "2500"
-eq "paging: three pages were asked for" "$(rg -c '^/rows limit=1000' "$stub_dir/log")" "3"
-rg -q 'offset=2000' "$stub_dir/log" && echo "ok   paging: offsets advance" || { echo "FAIL paging: offsets advance"; fail=1; }
+eq "paging: three pages were asked for" "$(count '^/rows limit=1000' "$stub_dir/log")" "3"
+grep -q 'offset=2000' "$stub_dir/log" && echo "ok   paging: offsets advance" || { echo "FAIL paging: offsets advance"; fail=1; }
 
 stub_reset
 gen_rows 2500
@@ -517,7 +520,7 @@ printf 'secretkey123' >"$stub_dir/need_key"
 rm -f "$cache"
 if refresh "$stub/rows" ; then echo "FAIL a source that needs a key refuses a request without one"; fail=1; else echo "ok   a source that needs a key refuses a request without one"; fi
 want_refresh "STRFRY_MEMBERS_APIKEY is accepted as apikey + Bearer" "$stub/rows" STRFRY_MEMBERS_APIKEY=secretkey123
-eq "apikey request carried both headers" "$(rg -c 'auth=ok' "$stub_dir/log")" "1"
+eq "apikey request carried both headers" "$(count 'auth=ok' "$stub_dir/log")" "1"
 eq "keyed fetch stored the key" "$(cache_keys)" "$(sorted "$member2")"
 refresh_keeps "a wrong key keeps the last good list" "$stub/rows" STRFRY_MEMBERS_APIKEY=wrong
 : >"$stub_dir/log"
@@ -536,7 +539,7 @@ wait "$key_pid" || true
 eq "the key never shows up in a process argument list" "$leaked" "0"
 eq "the check above looked while curl was running" "$seen_curl" "1"
 eq "the key never shows up in the plugin's output" \
-  "$(rg -c secretkey123 "$work/key.out" "$work/key.err" 2>/dev/null | wc -l | tr -d ' ')" "0"
+  "$(grep -l secretkey123 "$work/key.out" "$work/key.err" 2>/dev/null | wc -l | tr -d ' ')" "0"
 
 # a list that outlives max-stale is dropped when the source stays down
 stub_reset
@@ -599,7 +602,7 @@ refresher_pid() { # plugin-pid -> pid of its refresher
 have_refresher() { [ -n "$(refresher_pid "$1")" ]; }
 lock_owner() { local o=""; if [ -r "$cache.lock/pid" ]; then read -r o <"$cache.lock/pid" || true; fi; printf '%s' "$o"; }
 lock_owned_by() { [ "$(lock_owner)" = "$1" ]; }
-fetches() { rg -c '^/rows' "$stub_dir/log" 2>/dev/null || echo 0; }
+fetches() { count '^/rows' "$stub_dir/log"; }
 fetch_count_at_least() { [ "$(fetches)" -ge "$1" ]; }
 
 fast="STRFRY_MEMBERS_TICK_SECONDS=0.2"
