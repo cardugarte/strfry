@@ -37,11 +37,22 @@
 # A stamp, not the file's mtime: mtime has one-second resolution on some
 # filesystems and would miss two refreshes inside the same second.
 #
-# The refresher is a background child of the plugin. It never writes to stdout
-# (that is strfry's answer channel), is killed when the plugin ends (EOF or
-# SIGTERM), exits by itself within one tick if the plugin dies without cleanup
-# (SIGKILL), and takes a lock keyed by the plugin pid so a restart never leaves
-# two of them fetching.
+# The refresher is a background child of the plugin, run by a small supervisor
+# that restarts it if it dies. Neither writes to stdout (that is strfry's
+# answer channel); both are stopped when the plugin ends (EOF or SIGTERM) and
+# exit by themselves within one tick if the plugin dies without cleanup
+# (SIGKILL). The refresher takes a lock so a restart never leaves two of them
+# fetching. The lock records the plugin pid and a heartbeat the owner renews
+# every tick; a lock is taken over when its owner is dead, when it names the
+# very plugin that wants it (a leftover from an earlier life whose pid was
+# reused), or when its heartbeat has not changed for a while (a wedged owner, or
+# a pid that now belongs to some unrelated process).
+#
+# The max-stale rule does not depend on the refresher either: the supervisor
+# raises a flag file when the cache is older than max-stale, and the stage-1
+# reader, which already looks at the cache per event, treats the flag as an
+# empty list. A refresher that is dead, stopped or stuck therefore cannot keep
+# an old list in force.
 set -eu
 
 # ---------------------------------------------------------------------------
@@ -53,6 +64,8 @@ set -eu
 #   $CACHE                 line 1: "<epoch of last good fetch> <generation> <count>"
 #                          line 2: JSON array of lowercase hex pubkeys
 #   $CACHE.lock/pid        pid of the plugin whose refresher owns the lock
+#   $CACHE.lock/hb         heartbeat: changes every tick while the owner lives
+#   $CACHE.stale           exists while the cache is older than max-stale
 #   $CACHE.miss            exists when an event was refused and a refresh may help
 #   $CACHE.refresher.<pid> pid of that plugin's refresher (for diagnostics)
 #   $CACHE.work.<pid>      scratch for one fetch, removed when it ends
@@ -76,6 +89,10 @@ m_setup() {
     TIMEOUT=$(m_int "${STRFRY_MEMBERS_FETCH_TIMEOUT_SECONDS:-}" 3 1)
     MAXSTALE=$(m_int "${STRFRY_MEMBERS_MAX_STALE_SECONDS:-}" 21600 1)
     PAGE=$(m_int "${STRFRY_MEMBERS_PAGE_SIZE:-}" 1000 1)
+    # How long a lock heartbeat may stand still before the lock counts as
+    # abandoned. One fetch can take up to TIMEOUT seconds per page and the owner
+    # beats between pages, so twice that plus a margin never trips on a live one.
+    HBSTALE=$(m_int "${STRFRY_MEMBERS_LOCK_STALE_SECONDS:-}" $((2 * TIMEOUT + 5)) 1)
     CACHE=${STRFRY_MEMBERS_CACHE_FILE:-/tmp/strfry-members.json}
     # Seconds between refresher wake-ups. Whole seconds in production; the test
     # suite sets a fraction to keep itself fast.
@@ -101,6 +118,28 @@ m_setup() {
     [ -d "$cdir" ] || mkdir -p "$cdir" 2>/dev/null || m_log "cannot create $cdir"
     m_gen=0
     m_last_count=""
+    HB_ON=""
+    m_hbn=0
+}
+
+# m_alive <pid>: running, and not a zombie that nobody has waited for.
+m_alive() {
+    kill -0 "$1" 2>/dev/null || return 1
+    if [ -r "/proc/$1/stat" ]; then
+        mal_st=""
+        { read -r mal_st <"/proc/$1/stat"; } 2>/dev/null || :
+        mal_st=${mal_st##*) }
+        case $mal_st in Z*) return 1 ;; esac
+    fi
+    return 0
+}
+
+# m_hb: renew the lock heartbeat. Only the lock owner does it (HB_ON), and the
+# value only has to differ from the previous one.
+m_hb() {
+    [ -n "$HB_ON" ] || return 0
+    m_hbn=$((m_hbn + 1))
+    { printf '%s\n' "$m_hbn" >"$CACHE.lock/hb"; } 2>/dev/null || :
 }
 
 # m_get <url>: one GET into $W/body and $W/hdr. Succeeds only for a 2xx answer
@@ -152,6 +191,7 @@ m_fetch() {
     mf_pages=0
     while :; do
         mf_pages=$((mf_pages + 1))
+        m_hb
         if [ "$mf_pages" -gt "$MAXPAGES" ]; then m_log "members list longer than $MAXPAGES pages"; return 1; fi
         mf_url=$URL
         case $URL in
@@ -261,15 +301,20 @@ m_load_list() {
 }
 
 # Stage 1: forward strfry's lines to jq, preceded by a control line whenever the
-# cache generation stamp changed since the last one.
+# cache generation stamp or the stale flag changed since the last one. While the
+# stale flag is up the list jq holds is empty.
 m_stage1() {
     s1_seen=""
+    s1_state=""
     while IFS= read -r s1_line || [ -n "$s1_line" ]; do
         s1_cur=""
         { read -r s1_cur <"$CACHE"; } 2>/dev/null || :
-        if [ "$s1_cur" != "$s1_seen" ]; then
+        if [ -e "$CACHE.stale" ]; then s1_flag=stale; else s1_flag=ok; fi
+        if [ "$s1_cur" != "$s1_seen" ] || [ "$s1_flag" != "$s1_state" ]; then
             s1_seen=$s1_cur
-            printf '{"type":"members","list":%s}\n' "$(m_load_list)"
+            s1_state=$s1_flag
+            if [ "$s1_flag" = stale ]; then s1_list='[]'; else s1_list=$(m_load_list); fi
+            printf '{"type":"members","list":%s}\n' "$s1_list"
         fi
         printf '%s\n' "$s1_line"
     done
@@ -334,24 +379,45 @@ m_jq() {
     '
 }
 
-# m_acquire <plugin-pid>: take the refresher lock, or wait for a live owner to
-# end. A lock whose owner plugin is dead is taken over at once.
+# m_acquire <plugin-pid>: take the refresher lock, or wait until it is free. A
+# lock is abandoned, and taken over at once, when its owner is dead or when it
+# names this very plugin (a leftover of an earlier life: this plugin has not
+# taken it yet, so it cannot be the live owner). Otherwise it is abandoned once
+# neither its owner nor its heartbeat has changed for HBSTALE seconds, which
+# covers a pid that now belongs to an unrelated process and an owner that hangs.
 m_acquire() {
     ma_pp=$1
-    ma_empty=0
+    ma_seen=""
+    ma_since=$(date +%s)
     while :; do
         kill -0 "$ma_pp" 2>/dev/null || return 1
         if mkdir "$CACHE.lock" 2>/dev/null; then
             printf '%s\n' "$ma_pp" >"$CACHE.lock/pid" 2>/dev/null || return 1
+            HB_ON=1
+            m_hb
             return 0
         fi
         ma_owner=""
+        ma_hb=""
         { read -r ma_owner <"$CACHE.lock/pid"; } 2>/dev/null || :
-        if [ -z "$ma_owner" ]; then ma_empty=$((ma_empty + 1)); else ma_empty=0; fi
-        if { [ -n "$ma_owner" ] && ! kill -0 "$ma_owner" 2>/dev/null; } || [ "$ma_empty" -ge 10 ]; then
+        { read -r ma_hb <"$CACHE.lock/hb"; } 2>/dev/null || :
+        ma_now=$(date +%s)
+        if [ "$ma_owner|$ma_hb" != "$ma_seen" ]; then
+            ma_seen="$ma_owner|$ma_hb"
+            ma_since=$ma_now
+        fi
+        ma_stale=0
+        if [ "$ma_owner" = "$ma_pp" ]; then
+            ma_stale=1
+        elif [ -n "$ma_owner" ] && ! m_alive "$ma_owner"; then
+            ma_stale=1
+        elif [ $((ma_now - ma_since)) -ge "$HBSTALE" ]; then
+            ma_stale=1
+        fi
+        if [ "$ma_stale" = 1 ]; then
             if mv "$CACHE.lock" "$CACHE.lock.old.$ma_pp" 2>/dev/null; then
                 rm -rf "$CACHE.lock.old.$ma_pp"
-                ma_empty=0
+                ma_seen=""
                 continue
             fi
         fi
@@ -374,6 +440,7 @@ m_refresher() {
         mf2_owner=""
         { read -r mf2_owner <"$CACHE.lock/pid"; } 2>/dev/null || :
         [ "$mf2_owner" = "$mf2_pp" ] || exit 0
+        m_hb
         mf2_now=$(date +%s)
         mf2_since=$((mf2_now - mf2_last))
         mf2_due=0
@@ -395,11 +462,60 @@ m_refresher() {
     [ "$mf2_owner" = "$mf2_pp" ] && rm -rf "$CACHE.lock" || :
 }
 
+# Raise or lower the stale flag by the age of the cache (see the header).
+m_watch_stale() {
+    m_read_header
+    mws_now=$(date +%s)
+    if [ -n "$H_EPOCH" ] && [ $((mws_now - H_EPOCH)) -gt "$MAXSTALE" ]; then
+        [ -e "$CACHE.stale" ] || { : >"$CACHE.stale"; } 2>/dev/null || :
+    else
+        rm -f "$CACHE.stale"
+    fi
+}
+
+# What the supervisor does when it ends: stop the refresher (a stopped one needs
+# the CONT to see the TERM) and release what the plugin owned.
+m_sv_end() {
+    trap '' TERM INT HUP
+    if [ -n "$sv_rp" ]; then
+        kill "$sv_rp" 2>/dev/null || :
+        kill -CONT "$sv_rp" 2>/dev/null || :
+        wait "$sv_rp" 2>/dev/null || :
+    fi
+    sv_owner=""
+    { read -r sv_owner <"$CACHE.lock/pid"; } 2>/dev/null || :
+    [ "$sv_owner" = "$sv_pp" ] && rm -rf "$CACHE.lock" || :
+    rm -f "$CACHE.refresher.$sv_pp"
+}
+
+# The supervisor: a background child of the plugin that keeps one refresher
+# alive and watches the age of the cache. Like the refresher it never writes to
+# stdout and ends by itself, within one tick, when the plugin is gone.
+m_supervisor() {
+    sv_pp=$1
+    sv_rp=""
+    trap 'm_sv_end; exit 0' TERM INT HUP
+    while kill -0 "$sv_pp" 2>/dev/null; do
+        if [ -z "$sv_rp" ] || ! m_alive "$sv_rp"; then
+            if [ -n "$sv_rp" ]; then
+                wait "$sv_rp" 2>/dev/null || :
+                m_log "members refresher ended; restarting it"
+            fi
+            ( m_refresher "$sv_pp" ) >/dev/null 3<&- </dev/null &
+            sv_rp=$!
+            printf '%s\n' "$sv_rp" >"$CACHE.refresher.$sv_pp" 2>/dev/null || :
+        fi
+        m_watch_stale
+        sleep "$TICK" & wait $! || :
+    done
+    m_sv_end
+}
+
 m_cleanup() {
     trap '' TERM INT HUP
-    if [ -n "${RPID:-}" ]; then
-        kill "$RPID" 2>/dev/null || :
-        wait "$RPID" 2>/dev/null || :
+    if [ -n "${SPID:-}" ]; then
+        kill "$SPID" 2>/dev/null || :
+        wait "$SPID" 2>/dev/null || :
     fi
     if [ -n "${GPID:-}" ]; then kill "$GPID" 2>/dev/null || :; fi
     mc_owner=""
@@ -412,9 +528,8 @@ m_main() {
     m_setup
     exec 3<&0
     trap 'm_cleanup; exit 143' TERM INT HUP
-    ( m_refresher "$$" ) >/dev/null </dev/null &
-    RPID=$!
-    printf '%s\n' "$RPID" >"$CACHE.refresher.$$" 2>/dev/null || :
+    ( m_supervisor "$$" ) >/dev/null 3<&- </dev/null &
+    SPID=$!
     { m_stage1 | m_jq | m_stage3; } <&3 &
     GPID=$!
     exec 3<&-

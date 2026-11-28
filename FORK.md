@@ -129,7 +129,9 @@ key as `STRFRY_MEMBERS_APIKEY`.
 | `STRFRY_MEMBERS_CACHE_FILE` | `/tmp/strfry-members.json` | Where the list is kept between refreshes. |
 | `STRFRY_MEMBERS_PAGE_SIZE` | `1000` | Rows asked per page. Keep it at or below the server's row cap. |
 
-`STRFRY_MEMBERS_TICK_SECONDS` exists only so the test suite can run fast.
+`STRFRY_MEMBERS_TICK_SECONDS` and `STRFRY_MEMBERS_LOCK_STALE_SECONDS` (default
+twice the fetch timeout plus 5 seconds, see "How it works") exist only so the
+test suite can run fast.
 
 **What the source may return.** Either `{"pubkeys":["<64 hex>", ...]}` (taken as
 the whole list) or a PostgREST array `[{"pubkey":"<64 hex>"}, ...]`. Hex is
@@ -150,7 +152,10 @@ failed read, never a short list.
 - An empty list is accepted as empty only when the source really answered
   `[]` or `{"pubkeys":[]}`. An empty or unparseable body is a failure.
 - A list older than `STRFRY_MEMBERS_MAX_STALE_SECONDS` is dropped, and then only
-  `STRFRY_ALLOWED_PUBKEYS` admits. The cost of that choice: if the source is
+  `STRFRY_ALLOWED_PUBKEYS` admits. The age is watched by the supervisor (below),
+  not by the refresher, so a refresher that is dead, stopped or stuck cannot
+  keep an old list in force: within about a second of the limit the plugin
+  behaves as if the list were empty. The cost of that choice: if the source is
   down, a member removed at the source stays admitted for up to six hours.
 - A damaged or missing cache file admits nobody. After a failed fetch the next
   attempt comes after `STRFRY_MEMBERS_MISS_REFRESH_SECONDS`, not a full interval.
@@ -177,8 +182,23 @@ miss two refreshes inside one second. Not touching the script to make strfry
 reload the plugin: that would restart `jq` and kill the refresher on every
 change, and cannot signal a refusal back.) The refresher writes nothing to
 stdout, is killed when the plugin ends (EOF or SIGTERM), exits by itself
-within a second if the plugin is killed outright, and holds a lock keyed by the
-plugin pid, so a plugin restart or reload leaves exactly one.
+within a second if the plugin is killed outright, and holds a lock, so a plugin
+restart or reload leaves exactly one.
+
+The refresher is run by a small supervisor (also a child of the plugin, also
+silent on stdout) that restarts it if it dies and, every second, raises a flag
+file (`<cache>.stale`) while the cache is older than the max-stale limit. The
+per-event reader looks at that flag with a file test (no process spawn) and
+hands `jq` an empty list while it is up.
+
+The lock lives in `<cache>.lock/` and is not trusted just because it exists:
+`/tmp` can survive a container restart, so a lock left by a killed plugin may
+name a pid that is now the new plugin itself or some unrelated process. The
+owner renews a heartbeat (`<cache>.lock/hb`) every tick and between pages of a
+fetch. A waiting refresher takes the lock over when its owner is dead, when it
+names the waiting plugin itself, or when neither owner nor heartbeat has
+changed for `STRFRY_MEMBERS_LOCK_STALE_SECONDS` (default `2 * fetch timeout +
+5`). A live owner that keeps beating is never displaced.
 
 `jq` and `curl` are already in the runtime image (see the `Dockerfile`); nothing
 was added. `docker-entrypoint.sh` needs no change: strfry starts the plugin

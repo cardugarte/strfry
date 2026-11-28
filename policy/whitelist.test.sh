@@ -358,6 +358,8 @@ class H(BaseHTTPRequestHandler):
                 u.path, q.get("limit", ["-"])[0], q.get("offset", ["-"])[0], auth))
         if need is not None and auth != "ok":
             return self.reply(401, b'{"message":"no key"}')
+        if rd("down") is not None:
+            return self.reply(500, b'{"message":"source down"}')
         rows = json.loads(rd("rows.json", "[]"))
         if u.path in ("/rows", "/slow"):
             if u.path == "/slow":
@@ -423,7 +425,7 @@ wait_until 10 test -s "$stub_dir/port" || { echo "FAIL stub did not start"; cat 
 stub="http://127.0.0.1:$(<"$stub_dir/port")"
 
 stub_reset() {
-  rm -f "$stub_dir"/{need_key,cap,nototal,lie_total,ignore_offset,raw.body,raw.status,raw.location,log,slow_seconds}
+  rm -f "$stub_dir"/{down,need_key,cap,nototal,lie_total,ignore_offset,raw.body,raw.status,raw.location,log,slow_seconds}
   printf '[]' >"$stub_dir/rows.json"
   : >"$stub_dir/log"
 }
@@ -563,6 +565,7 @@ live_start() { # slot VAR=val...   (fds: a -> 7/8, b -> 5/6)
   mkfifo "$work/$slot.in" "$work/$slot.out"
   (
     for kv in "$@"; do export "$kv"; done
+    ${LIVE_PRE:-:}
     exec_plugin
   ) <"$work/$slot.in" >"$work/$slot.out" 2>"$work/$slot.err" &
   case $slot in
@@ -730,6 +733,115 @@ eq "two plugins: the second one still answers from the shared cache" \
   "$(live_ask a "$(ev new 1 "$member1" '[]')")" "$accept"
 live_close a
 live_close b
+
+# -- a stale refresher lock must not disable the feature ---------------------
+# /tmp can survive a container restart, so a lock left behind by a killed
+# plugin may name a pid that is now the new plugin itself, or any other live
+# process. Neither may keep the refresher from fetching.
+
+plant_self_lock() { # runs inside the subshell that becomes the plugin
+  mkdir "$cache.lock"
+  # $BASHPID needs bash 4; the parent of a child shell is this subshell
+  sh -c 'printf "%s\n" "$PPID"' >"$cache.lock/pid"
+}
+plant_foreign_lock() { # $foreign_pid is a live process that is not a refresher
+  mkdir "$cache.lock"
+  printf '%s\n' "$foreign_pid" >"$cache.lock/pid"
+}
+
+stub_reset
+set_rows "$member1"
+rm -rf "$cache" "$cache".*
+LIVE_PRE=plant_self_lock live_start a "STRFRY_MEMBERS_URL=$stub/rows" "STRFRY_MEMBERS_CACHE_FILE=$cache" \
+  STRFRY_MEMBERS_REFRESH_SECONDS=1 STRFRY_MEMBERS_MISS_REFRESH_SECONDS=600 "$fast"
+assert "stale lock naming the plugin's own pid: the source is fetched" wait_until 6 fetch_count_at_least 1
+wait_until 6 cache_has "$member1" || true
+eq "stale lock naming the plugin's own pid: a listed member is admitted" \
+  "$(live_ask a "$(ev new 1 "$member1" '[]')")" "$accept"
+assert "stale lock naming the plugin's own pid: the plugin owns the lock now" lock_owned_by "$live_pid_a"
+live_close a
+
+stub_reset
+set_rows "$member1"
+rm -rf "$cache" "$cache".*
+sleep 60 &
+foreign_pid=$!
+LIVE_PRE=plant_foreign_lock live_start a "STRFRY_MEMBERS_URL=$stub/rows" "STRFRY_MEMBERS_CACHE_FILE=$cache" \
+  STRFRY_MEMBERS_REFRESH_SECONDS=1 STRFRY_MEMBERS_MISS_REFRESH_SECONDS=600 \
+  STRFRY_MEMBERS_FETCH_TIMEOUT_SECONDS=1 STRFRY_MEMBERS_LOCK_STALE_SECONDS=2 "$fast"
+assert "stale lock naming an unrelated live process: the source is fetched" wait_until 8 fetch_count_at_least 1
+wait_until 6 cache_has "$member1" || true
+eq "stale lock naming an unrelated live process: a listed member is admitted" \
+  "$(live_ask a "$(ev new 1 "$member1" '[]')")" "$accept"
+live_close a
+kill "$foreign_pid" 2>/dev/null || true
+
+# ...while a live, heartbeating owner keeps its lock for as long as it lives
+stub_reset
+set_rows "$member1"
+rm -rf "$cache" "$cache".*
+live_start b "STRFRY_MEMBERS_URL=$stub/rows" "STRFRY_MEMBERS_CACHE_FILE=$cache" \
+  STRFRY_MEMBERS_REFRESH_SECONDS=1 STRFRY_MEMBERS_MISS_REFRESH_SECONDS=600 \
+  STRFRY_MEMBERS_LOCK_STALE_SECONDS=2 "$fast"
+wait_until 6 lock_owned_by "$live_pid_b" || true
+live_start a "STRFRY_MEMBERS_URL=$stub/rows" "STRFRY_MEMBERS_CACHE_FILE=$cache" \
+  STRFRY_MEMBERS_REFRESH_SECONDS=1 STRFRY_MEMBERS_MISS_REFRESH_SECONDS=600 \
+  STRFRY_MEMBERS_LOCK_STALE_SECONDS=2 "$fast"
+sleep 5
+assert "a heartbeating owner keeps the lock past the stale window" lock_owned_by "$live_pid_b"
+live_close a
+live_close b
+
+# -- the max-stale drop must not depend on one process staying alive ----------
+
+stub_reset
+set_rows "$member1"
+rm -rf "$cache" "$cache".*
+live_start a "STRFRY_MEMBERS_URL=$stub/rows" "STRFRY_MEMBERS_CACHE_FILE=$cache" \
+  STRFRY_MEMBERS_REFRESH_SECONDS=1 STRFRY_MEMBERS_MISS_REFRESH_SECONDS=1 \
+  STRFRY_MEMBERS_MAX_STALE_SECONDS=3 "$fast"
+wait_until 6 have_refresher "$live_pid_a" || true
+wait_until 6 cache_has "$member1" || true
+eq "stale: the member is admitted while the source is up" \
+  "$(live_ask a "$(ev new 1 "$member1" '[]')")" "$accept"
+rp_old="$(refresher_pid "$live_pid_a")"
+kill -KILL "$rp_old" 2>/dev/null || true
+touch "$stub_dir/down"
+sleep 8
+eq "stale: after the refresher is killed and the source is down, the old list is dropped" \
+  "$(live_ask a "$(ev new 1 "$member1" '[]')")" "$reject"
+eq "stale: a static key is still admitted" \
+  "$(live_ask a "$(ev new 1 "$allowed" '[]')")" "$accept"
+rp_new="$(refresher_pid "$live_pid_a")"
+assert "stale: the killed refresher was replaced by a live one" alive "${rp_new:-0}"
+assert "stale: the replacement is a different process" test "$rp_new" != "$rp_old"
+rm -f "$stub_dir/down"
+wait_until 6 cache_has "$member1" || true
+eq "stale: when the source comes back the member is admitted again" \
+  "$(live_ask a "$(ev new 1 "$member1" '[]')")" "$accept"
+live_close a
+
+# a refresher that is alive but wedged (stopped) cannot keep an old list in force
+stub_reset
+set_rows "$member1"
+rm -rf "$cache" "$cache".*
+live_start a "STRFRY_MEMBERS_URL=$stub/rows" "STRFRY_MEMBERS_CACHE_FILE=$cache" \
+  STRFRY_MEMBERS_REFRESH_SECONDS=1 STRFRY_MEMBERS_MISS_REFRESH_SECONDS=1 \
+  STRFRY_MEMBERS_MAX_STALE_SECONDS=3 "$fast"
+wait_until 6 have_refresher "$live_pid_a" || true
+wait_until 6 cache_has "$member1" || true
+eq "wedged: the member is admitted while the refresher works" \
+  "$(live_ask a "$(ev new 1 "$member1" '[]')")" "$accept"
+rp_wedged="$(refresher_pid "$live_pid_a")"
+kill -STOP "$rp_wedged" 2>/dev/null || true
+sleep 6
+eq "wedged: a list older than max-stale is refused" \
+  "$(live_ask a "$(ev new 1 "$member1" '[]')")" "$reject"
+eq "wedged: a static key is still admitted" \
+  "$(live_ask a "$(ev new 1 "$allowed" '[]')")" "$accept"
+kill -CONT "$rp_wedged" 2>/dev/null || true
+live_close a
+assert "wedged: the stopped refresher is gone once the plugin ends" wait_until 3 not_alive "${rp_wedged:-0}"
 
 # -- feature off: the same final command as before, no state at all ----------
 
