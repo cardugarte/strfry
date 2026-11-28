@@ -1,0 +1,23 @@
+name: policy tests
+
+# Runs the write-policy plugin tests inside the same Alpine release the
+# runtime image uses, so busybox ash, jq and curl are the shipped versions.
+on:
+  push:
+    branches: [ travelsats, 'feat/**', 'fix/**' ]
+    paths: [ 'policy/**', 'Dockerfile', '.github/workflows/policy-test.yml' ]
+  pull_request:
+    paths: [ 'policy/**', 'Dockerfile', '.github/workflows/policy-test.yml' ]
+
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    container: alpine:3.18.3
+    steps:
+      - name: Install tools
+        run: apk add --no-cache bash jq curl python3 procps git
+      - uses: actions/checkout@v4
+      - name: Versions
+        run: jq --version && curl --version | head -1 && busybox | head -1
+      - name: Policy tests with busybox ash
+        run: WHITELIST_SHELL=sh bash policy/whitelist.test.sh

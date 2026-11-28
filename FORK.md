@@ -43,6 +43,7 @@ untouched.
 | `STRFRY_BIND` | listen interface |
 | `STRFRY_WRITE_POLICY_PLUGIN` | `relay.writePolicy.plugin` |
 | `STRFRY_ALLOWED_PUBKEYS` | read by the plugin itself, not by strfry |
+| `STRFRY_MEMBERS_*` | read by the plugin itself; opt-in members source, see [Members source](#members-source-opt-in-the-dev-relay-only) |
 
 ## Write policy
 
@@ -51,7 +52,7 @@ policy lives in plugins. `policy/whitelist.sh` accepts writes only from the
 pubkeys in `STRFRY_ALLOWED_PUBKEYS` (comma-separated hex, not npub) and
 **fails closed** — an empty list rejects everything.
 
-It runs as one streaming `jq` process, not a shell read loop: strfry blocks
+It runs as one streaming `jq` process (in front of which the optional members source puts a thin reader, see below), not a per-event shell loop: strfry blocks
 waiting for the plugin's answer before sending the next event, so spawning a
 process per event would become the relay's write ceiling. `jq` is installed in
 the runtime image for this.
@@ -84,8 +85,193 @@ nak req -k 1059 -p "$RECIP" "$RELAY"                                            
 
 Deploy: on Fly run `fly config validate --config ./fly.toml --strict`, then
 `fly deploy --config fly.toml` from a checkout of the new tag. On Coolify push
-the tag (next is `v1.1.1-ts.4`), wait for the GHCR build, bump the image tag,
+the tag (next is `v1.1.1-ts.5`; `v1.1.1-ts.4` is already taken), wait for the GHCR build, bump the image tag,
 and redeploy.
+
+### Members source (opt-in; the dev relay only)
+
+`policy/whitelist.sh` can also admit **members**: pubkeys it fetches over HTTPS
+from a URL the operator configures. It is **off unless `STRFRY_MEMBERS_URL` is
+set**. With it unset (or empty) the script ends in the same `exec jq` as before
+and behaves exactly as described above, so Fly is unaffected.
+
+> **Production must leave `STRFRY_MEMBERS_*` unset.** `fly.toml` does not set
+> them and must not. Production admits only `STRFRY_ALLOWED_PUBKEYS` (plus
+> gift wraps addressed to it). Check before any Fly deploy:
+> `rg STRFRY_MEMBERS fly.toml` prints nothing.
+
+**The rule, when the source is on.** An event is accepted when its author is in
+`STRFRY_ALLOWED_PUBKEYS` or in the members list. A kind 1059 gift wrap is
+accepted when it has exactly one `p` tag and that pubkey is in
+`STRFRY_ALLOWED_PUBKEYS` or in the members list (same shape rules as before).
+Everything else is refused with `blocked: not on write whitelist`, unchanged.
+Reads are untouched: only kinds 4 and 1059 are read-restricted.
+
+The plugin is agnostic about *who a member is*. It admits whatever pubkeys the
+URL returns. The Travelsats rule, "an account that belongs to a club", lives in
+the URL the operator sets:
+
+```
+<SUPABASE_URL>/rest/v1/user_view?select=pubkey&club=not.is.null&order=pubkey.asc
+```
+
+(`order=pubkey.asc` keeps paging stable.) The URL is read with the public anon
+key as `STRFRY_MEMBERS_APIKEY`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `STRFRY_MEMBERS_URL` | unset | Source URL. Unset or empty = feature off. |
+| `STRFRY_MEMBERS_APIKEY` | unset | Optional. Sent as `apikey:` and `Authorization: Bearer`. |
+| `STRFRY_MEMBERS_REFRESH_SECONDS` | `60` | Background refresh interval. |
+| `STRFRY_MEMBERS_MISS_REFRESH_SECONDS` | `10` | At most one extra refresh per this window, triggered by a refusal. |
+| `STRFRY_MEMBERS_FETCH_TIMEOUT_SECONDS` | `3` | Connect and total timeout of each request. |
+| `STRFRY_MEMBERS_MAX_STALE_SECONDS` | `21600` | A list older than this is dropped. |
+| `STRFRY_MEMBERS_CACHE_FILE` | `/tmp/strfry-members.json` | Where the list is kept between refreshes. |
+| `STRFRY_MEMBERS_PAGE_SIZE` | `1000` | Rows asked per page. Keep it at or below the server's row cap. |
+
+`STRFRY_MEMBERS_TICK_SECONDS` and `STRFRY_MEMBERS_LOCK_STALE_SECONDS` (default
+twice the fetch timeout plus 5 seconds, see "How it works") exist only so the
+test suite can run fast.
+
+**What the source may return.** Either `{"pubkeys":["<64 hex>", ...]}` (taken as
+the whole list) or a PostgREST array `[{"pubkey":"<64 hex>"}, ...]`. Hex is
+accepted in either case and normalised to lowercase. For an `http(s)` array
+source the plugin pages with `limit` and `offset`, sends `Prefer: count=exact`,
+and keeps going until the reported `Content-Range` total is reached. If the
+server reports no total, a page shorter than `STRFRY_MEMBERS_PAGE_SIZE` ends
+it (so the page size must not exceed the server's cap). A server that ignores
+`offset`, ends before its own total, or serves more than 500 pages is a
+failed read, never a short list.
+
+**Failure behaviour (it never gets worse than "static list only").**
+
+- A fetch that fails, times out, returns a non-2xx status (a redirect counts:
+  none is followed), exceeds 16 MiB, or returns anything that is not a valid
+  list of 64-hex pubkeys leaves the **last good list** in place. One bad entry
+  spoils the whole response.
+- An empty list is accepted as empty only when the source really answered
+  `[]` or `{"pubkeys":[]}`. An empty or unparseable body is a failure.
+- A list older than `STRFRY_MEMBERS_MAX_STALE_SECONDS` is dropped, and then only
+  `STRFRY_ALLOWED_PUBKEYS` admits. The age is watched by the supervisor (below),
+  not by the refresher, so a refresher that is dead, stopped or stuck cannot
+  keep an old list in force: within about a second of the limit the plugin
+  behaves as if the list were empty. The cost of that choice: if the source is
+  down, a member removed at the source stays admitted for up to six hours.
+- A damaged or missing cache file admits nobody. After a failed fetch the next
+  attempt comes after `STRFRY_MEMBERS_MISS_REFRESH_SECONDS`, not a full interval.
+- The API key travels on curl's standard input as a header file: not in a
+  process argument, not on disk, not in the logs.
+
+**A new member waits seconds, not a restart.** An account that just got its
+name is admitted by the next refresh (at most 60 s). Sooner: when an event
+from an author, or a gift wrap for a recipient, is refused, the plugin may
+trigger one immediate refresh. That is bounded for the whole relay, not per key
+(one every `STRFRY_MEMBERS_MISS_REFRESH_SECONDS`, whoever the keys are), and it
+never delays the answer: the event that caused it is refused and the client's
+retry succeeds. A flood of events from fresh keys therefore costs one request
+to the source per window, at most.
+
+**How it works.** strfry runs the plugin as one long-lived process, so nothing
+may block it. A background refresher (a child of the plugin) fetches the list
+and writes it atomically to the cache file. In front of the streaming `jq`
+sits a thin shell reader that, per event, reads the first line of that file (a
+generation stamp) and only when it changed hands `jq` a control line with the
+new list. No network call and no process spawn happens on the event path. (Not
+the file's mtime: it has one-second resolution on some filesystems and would
+miss two refreshes inside one second. Not touching the script to make strfry
+reload the plugin: that would restart `jq` and kill the refresher on every
+change, and cannot signal a refusal back.) The refresher writes nothing to
+stdout, is killed when the plugin ends (EOF or SIGTERM), exits by itself
+within a second if the plugin is killed outright, and holds a lock, so a plugin
+restart or reload leaves exactly one.
+
+The refresher is run by a small supervisor (also a child of the plugin, also
+silent on stdout) that restarts it if it dies and, every second, raises a flag
+file (`<cache>.stale`) while the cache is older than the max-stale limit. The
+per-event reader looks at that flag with a file test (no process spawn) and
+hands `jq` an empty list while it is up.
+
+The lock lives in `<cache>.lock/` and is not trusted just because it exists:
+`/tmp` can survive a container restart, so a lock left by a killed plugin may
+name a pid that is now the new plugin itself or some unrelated process. The
+owner renews a heartbeat (`<cache>.lock/hb`) every tick and between pages of a
+fetch. A waiting refresher takes the lock over when its owner is dead, when it
+names the waiting plugin itself, or when neither owner nor heartbeat has
+changed for `STRFRY_MEMBERS_LOCK_STALE_SECONDS` (default `2 * fetch timeout +
+5`). A live owner that keeps beating is never displaced.
+
+`jq` and `curl` are already in the runtime image (see the `Dockerfile`); nothing
+was added. `docker-entrypoint.sh` needs no change: strfry starts the plugin
+with the container's environment.
+
+`/app/policy/whitelist.sh --refresh-once` does one synchronous fetch with the
+current environment and prints `members: N keys cached in <file>`. It exits
+non-zero (and leaves the cache alone) if the source cannot be used.
+
+**Follow-up work, not done here (standard signalling).**
+
+- The relay's NIP-11 document should set `limitation.restricted_writes: true`
+  once the relay is meant to be advertised as write-restricted (check that this
+  strfry version can emit it; if not, it needs a small patch).
+- The refusal text should tell a rejected user how to become a member, for
+  example `blocked: not on write whitelist - join a club at travelsats.ar`. The
+  machine prefix `blocked:` (NIP-01) stays. The message is deliberately left
+  as it is here, because the rule is specified to refuse "with the same message
+  as today".
+
+Tests, without strfry: `bash policy/whitelist.test.sh` (needs bash, jq, curl and
+python3; every URL is `file://` or `127.0.0.1`). Run the members cases under
+another shell with `WHITELIST_SHELL=dash bash policy/whitelist.test.sh`.
+
+#### Turning it on for the dev relay (Coolify, `relay-dev.travelsats.ar`)
+
+Next tag: **`v1.1.1-ts.5`**. `v1.1.1-ts.4` already exists (the gift-wrap
+exemption) and is what Fly runs; the dev instance may still run an older
+image, and a build from this branch carries the gift-wrap exemption too.
+
+1. Merge this branch into `travelsats`, tag it `v1.1.1-ts.5` and push the tag.
+   Wait for the GHCR build of `ghcr.io/cardugarte/strfry:v1.1.1-ts.5`.
+2. Check the source answers before touching Coolify (placeholders in angle
+   brackets; the anon key is public). Expect a JSON array of `{"pubkey": ...}`:
+
+   ```
+   curl -s -H "apikey: <ANON_KEY>" -H "Authorization: Bearer <ANON_KEY>" \
+     "<SUPABASE_URL>/rest/v1/user_view?select=pubkey&club=not.is.null&order=pubkey.asc&limit=3"
+   ```
+
+   A `401`, a `404` or `[]` means the view is not readable by the anon key or
+   no member has a club yet. Stop and settle that first.
+3. In Coolify, on the dev application, keep the existing variables and add:
+
+   ```
+   STRFRY_MEMBERS_URL      <SUPABASE_URL>/rest/v1/user_view?select=pubkey&club=not.is.null&order=pubkey.asc
+   STRFRY_MEMBERS_APIKEY   <the project's public anon key>
+   ```
+
+   Leave `STRFRY_ALLOWED_PUBKEYS` as it is (the corporate key). The other
+   `STRFRY_MEMBERS_*` defaults are right for dev.
+4. Set the image tag to `v1.1.1-ts.5` and redeploy. Leave Coolify's own health
+   check off, as above.
+5. Check afterwards, from the Coolify terminal of the container:
+
+   ```
+   /app/policy/whitelist.sh --refresh-once      # expect: members: N keys cached in /tmp/strfry-members.json
+   ```
+
+   then from a machine with `nak`, with `RELAY=wss://relay-dev.travelsats.ar`:
+
+   ```
+   nak event -k 1 -c "member test" --sec <a-member-secret-key> "$RELAY"          # expect OK
+   nak event -k 1 -c "should-fail" --sec "$(nak key generate)" "$RELAY"          # expect blocked: not on write whitelist
+   nak event -k 1059 -c "test-wrap" -p <a-member-pubkey> --sec "$(nak key generate)" "$RELAY"   # expect OK
+   ```
+
+   and, last, give a test account a club: it is admitted within a minute
+   without restarting anything (within about ten seconds if it retries after a
+   first refusal).
+
+If anything looks wrong, unset `STRFRY_MEMBERS_URL` in Coolify and redeploy: the
+relay is back to the static list.
 
 ### The policy is on by default, and the entrypoint enforces it
 
