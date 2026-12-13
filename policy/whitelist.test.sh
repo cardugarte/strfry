@@ -60,6 +60,24 @@ check "1059 with two p tags, one whitelisted -> reject" \
   "$(ev new 1059 "$random" "[[\"p\",\"$allowed\"],[\"p\",\"$random\"]]")" "$reject"
 check "1059 with one whitelisted p tag plus an e tag -> accept" \
   "$(ev new 1059 "$random" "[[\"e\",\"x\"],[\"p\",\"$allowed\"]]")" "$accept"
+check "kind 24133 random author with one p tag -> accept" \
+  "$(ev new 24133 "$random" "[[\"p\",\"$random\"]]")" "$accept"
+check "kind 24133 upper-case p value -> accept" \
+  "$(ev new 24133 "$random" "[[\"p\",\"$(printf '%s' "$random" | tr b B)\"]]")" "$accept"
+check "kind 24133 without p tag -> reject" \
+  "$(ev new 24133 "$random" '[["e","x"]]')" "$reject"
+check "kind 24133 with no tags -> reject" \
+  "$(ev new 24133 "$random" '[]')" "$reject"
+check "kind 24133 with two p tags -> reject" \
+  "$(ev new 24133 "$random" "[[\"p\",\"$allowed\"],[\"p\",\"$random\"]]")" "$reject"
+check "kind 24133 with malformed p value -> reject" \
+  "$(ev new 24133 "$random" '[["p","not-hex"],["p"],["p",42]]')" "$reject"
+check "kind 24133 with a single non-hex p value -> reject" \
+  "$(ev new 24133 "$random" '[["p","not-hex"]]')" "$reject"
+check "kind 1 random author with one p tag -> still reject" \
+  "$(ev new 1 "$random" "[[\"p\",\"$allowed\"]]")" "$reject"
+check "kind 24134 random author with one p tag -> still reject" \
+  "$(ev new 24134 "$random" "[[\"p\",\"$random\"]]")" "$reject"
 check "non-new type is ignored" \
   "$(ev lookback 1 "$allowed" '[]')" ""
 
@@ -195,6 +213,18 @@ mcheck "members: 1059 with a malformed p value -> reject" \
   "$(ev new 1059 "$random" '[["p","not-hex"],["p"],["p",42]]')" "$reject"
 mcheck "members: 1059 without a p tag -> reject" \
   "$(ev new 1059 "$random" '[["e","x"]]')" "$reject"
+mcheck "members: 24133 from a random author, one p tag -> accept" \
+  "$(ev new 24133 "$random" "[[\"p\",\"$random\"]]")" "$accept"
+mcheck "members: 24133 without a p tag -> reject" \
+  "$(ev new 24133 "$random" '[["e","x"]]')" "$reject"
+mcheck "members: 24133 with two p tags -> reject" \
+  "$(ev new 24133 "$random" "[[\"p\",\"$member1\"],[\"p\",\"$random\"]]")" "$reject"
+mcheck "members: 24133 with a malformed p value -> reject" \
+  "$(ev new 24133 "$random" '[["p","not-hex"],["p"],["p",42]]')" "$reject"
+mcheck "members: kind 1 from a non-member with one p tag -> still reject" \
+  "$(ev new 1 "$random" "[[\"p\",\"$member1\"]]")" "$reject"
+mcheck "members: kind 24134 from a non-member with one p tag -> still reject" \
+  "$(ev new 24134 "$random" "[[\"p\",\"$random\"]]")" "$reject"
 mcheck "members: non-new type is ignored" \
   "$(ev lookback 1 "$member1" '[]')" ""
 
@@ -213,6 +243,10 @@ for variant in empty absent; do
     "$(ev new 1059 "$random" "[[\"p\",\"$allowed\"],[\"p\",\"$random\"]]")" "$reject"
   mcheck "members($variant): 1059 p tag plus e tag -> accept" \
     "$(ev new 1059 "$random" "[[\"e\",\"x\"],[\"p\",\"$allowed\"]]")" "$accept"
+  mcheck "members($variant): 24133 one p tag -> accept" \
+    "$(ev new 24133 "$random" "[[\"p\",\"$random\"]]")" "$accept"
+  mcheck "members($variant): 24133 two p tags -> reject" \
+    "$(ev new 24133 "$random" "[[\"p\",\"$allowed\"],[\"p\",\"$random\"]]")" "$reject"
 done
 
 # -- a stale or damaged cache admits nobody ----------------------------------

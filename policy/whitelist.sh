@@ -14,8 +14,19 @@
 # whitelist can never admit them; scoping on the single recipient keeps the
 # relay an inbox for members only (extra `p` tags cannot piggyback on a
 # member), while still letting external NIP-17 clients write to a member.
-# Reads of kinds 4 and 1059 stay NIP-42 gated in strfry.conf. Every other kind
-# still goes through the author whitelist.
+# Reads of kinds 4 and 1059 stay NIP-42 gated in strfry.conf.
+#
+# Exemption: kind 24133 (NIP-46 remote signer request or response) is accepted
+# from ANY author provided it has EXACTLY ONE `p` tag holding a 64-hex pubkey
+# (the other party). NIP-46 clients sign with a throwaway client key and the
+# remote signer may use a key that is not the member's own, so neither author
+# nor recipient can be checked against the whitelist; the shape check is all
+# the protocol allows. Kind 24133 is ephemeral, so strfry relays it to live
+# subscribers and never stores it. Size is bounded by strfry.conf
+# (maxEventSize, maxNumTags, maxTagValSize), as for gift wraps. Reads of 24133
+# are NOT NIP-42 gated unless strfry.conf lists it in restrictedReadKinds; the
+# content is NIP-44 encrypted to the recipient. Every other kind still goes
+# through the author whitelist.
 #
 # Implemented as a single streaming jq process rather than a shell read loop.
 # strfry waits for a response before sending the next event, so per-event
@@ -364,6 +375,15 @@ m_jq() {
                                      | ($recipient | test("^[0-9a-f]{64}$"))
                                        and ok($recipient))
                           )
+                      ) or (
+                          $req.event.kind == 24133
+                          and (
+                              [ ($req.event.tags // [])[]
+                                | select(type == "array" and .[0] == "p") ] as $ptags
+                              | ($ptags | length) == 1
+                                and ($ptags[0][1] | type == "string")
+                                and ($ptags[0][1] | ascii_downcase | test("^[0-9a-f]{64}$"))
+                          )
                       ) or ok($req.event.pubkey | ascii_downcase) then
                         { id: $req.event.id, action: "accept" }
                     else
@@ -575,6 +595,15 @@ exec jq -c --unbuffered --arg allowed "${STRFRY_ALLOWED_PUBKEYS:-}" '
                 and ($ptags[0][1] | ascii_downcase | . as $recipient
                      | ($recipient | test("^[0-9a-f]{64}$"))
                        and ($whitelist | index($recipient)))
+          )
+      ) or (
+          $req.event.kind == 24133
+          and (
+              [ ($req.event.tags // [])[]
+                | select(type == "array" and .[0] == "p") ] as $ptags
+              | ($ptags | length) == 1
+                and ($ptags[0][1] | type == "string")
+                and ($ptags[0][1] | ascii_downcase | test("^[0-9a-f]{64}$"))
           )
       ) or ($whitelist | index($req.event.pubkey | ascii_downcase)) then
           { id: $req.event.id, action: "accept" }
