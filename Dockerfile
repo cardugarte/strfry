@@ -1,7 +1,7 @@
 # Built by Akito
 # npub1wprtv89px7z2ut04vvquscpmyfuzvcxttwy2csvla5lvwyj807qqz5aqle
 
-FROM alpine:3.18.3 AS build
+FROM alpine:3.24 AS build
 
 ENV TZ=Europe/London
 
@@ -33,11 +33,12 @@ RUN make setup-golpe
 RUN --mount=type=cache,target=/build/.cache \
     make -j2
 
-FROM alpine:3.18.3
+FROM alpine:3.24
 
 WORKDIR /app
 
 RUN \
+  apk --no-cache upgrade && \
   apk --no-cache add \
     lmdb \
     flatbuffers \
@@ -45,6 +46,8 @@ RUN \
     libb2 \
     zstd \
     libressl \
+    libressl4.3-libcrypto \
+    libressl4.3-libssl \
     jq \
     curl \
   && rm -rf /var/cache/apk/*

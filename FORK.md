@@ -329,6 +329,15 @@ therefore rendered a config byte-identical to the committed one. That stopped
 being true when Fly became production: `serviceUrl` has to match the hostname
 clients dial, because NIP-42 validates the AUTH challenge against it.
 
+### Base image and CVEs
+
+The Dockerfile builds on `alpine:3.24` (not 3.18, which is EOL) and runs
+`apk --no-cache upgrade` in the runtime stage so a fresh build picks up current
+package fixes. The runtime stage must also install `libressl4.3-libcrypto` and
+`libressl4.3-libssl`: on 3.24 the `libressl` package no longer ships the shared
+libraries, and without those two packages the binary cannot start
+(`libcrypto.so.57`, `libssl.so.60`).
+
 ### Coolify — `relay-dev.travelsats.ar`
 
 Runs `ghcr.io/cardugarte/strfry:<tag>`, built by
