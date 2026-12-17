@@ -3,6 +3,8 @@
 #include <iostream>
 #include <memory>
 #include <algorithm>
+#include <mutex>
+#include <unordered_map>
 
 #include <hoytech/time.h>
 #include <hoytech/hex.h>
@@ -173,8 +175,58 @@ struct RelayServerCtx {
     flat_hash_map<uint64_t, AuthSession> connIdToAuthSession;
 };
 
+// Per-IP EVENT rate limiter using a token bucket. Shared across all ingester
+// threads (guarded by a mutex), so the configured rate is relay-wide rather
+// than per thread. Disabled when the configured rate is 0.
+struct IpEventRateLimiter {
+    struct Bucket {
+        double tokens = 0.0;
+        uint64_t lastRefillUs = 0;
+        uint64_t lastSeenUs = 0;
+    };
+
+    std::mutex mutex;
+    std::unordered_map<std::string, Bucket> buckets;
+    uint64_t lastSweepUs = 0;
+
+    bool allow(const std::string &ipKey, uint64_t ratePerSecond) {
+        if (ratePerSecond == 0) return true;
+
+        auto now = hoytech::curr_time_us();
+        std::lock_guard<std::mutex> lock(mutex);
+
+        if (now - lastSweepUs > 60'000'000ULL) {
+            lastSweepUs = now;
+            for (auto it = buckets.begin(); it != buckets.end(); ) {
+                if (now - it->second.lastSeenUs > 600'000'000ULL) it = buckets.erase(it);
+                else ++it;
+            }
+        }
+
+        auto &b = buckets[ipKey];
+        if (b.lastRefillUs == 0) {
+            b.tokens = static_cast<double>(ratePerSecond);
+            b.lastRefillUs = now;
+        } else {
+            double elapsedSec = static_cast<double>(now - b.lastRefillUs) / 1e6;
+            double cap = static_cast<double>(ratePerSecond);
+            b.tokens = std::min(cap, b.tokens + elapsedSec * cap);
+            b.lastRefillUs = now;
+        }
+        b.lastSeenUs = now;
+
+        if (b.tokens >= 1.0) {
+            b.tokens -= 1.0;
+            return true;
+        }
+        return false;
+    }
+};
+
 struct RelayServer {
     uS::Async *hubTrigger = nullptr;
+
+    IpEventRateLimiter eventRateLimiter;
 
     // Thread Pools
 

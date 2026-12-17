@@ -91,6 +91,15 @@ config:
   - name: relay__maxPendingOutboundBytes
     desc: "Per-connection cap on unsent outbound bytes buffered inside the websocket library (0 = unlimited). Default 33554432 (32 MiB) aligns with worst-case outbound for one maximal filter under default maxFilterLimit * maxEventSize. Connections exceeding this are terminated to bound memory used by slow/stalled clients."
     default: 33554432
+  - name: relay__metrics__enabled
+    desc: "Serve Prometheus metrics at /metrics. Disabled by default: the endpoint then answers 404."
+    default: false
+  - name: relay__maxConnectionsPerIp
+    desc: "Maximum simultaneous WebSocket connections per client IP (0 = unlimited). Only meaningful behind a proxy that sets relay.realIpHeader; without it the proxy address is the client IP."
+    default: 0
+  - name: relay__maxEventsPerIpPerSecond
+    desc: "Sustained EVENT messages per client IP per second using a token bucket (0 = unlimited). Same realIpHeader caveat as maxConnectionsPerIp."
+    default: 0
 
   - name: relay__writePolicy__plugin
     desc: "If non-empty, path to an executable script that implements the writePolicy plugin logic"
