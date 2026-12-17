@@ -88,6 +88,26 @@ Deploy: on Fly run `fly config validate --config ./fly.toml --strict`, then
 the tag (next is `v1.1.1-ts.5`; `v1.1.1-ts.4` is already taken), wait for the GHCR build, bump the image tag,
 and redeploy.
 
+### Kind 24133 (NIP-46 remote signer) is exempt from the author whitelist
+
+A remote signer and the app talk through kind 24133 events signed by keys that
+are never members: the app's throwaway client key and the signer's own key.
+`policy/whitelist.sh` therefore accepts kind 24133 from **any** author as long
+as it has **exactly one** `p` tag holding a 64-hex pubkey (case-insensitive).
+Unlike gift wraps, the `p` value does not have to be a member, because neither
+party of the pairing is one. Events with no `p` tag, several, or a malformed
+value are rejected. Kind 24133 is ephemeral: strfry forwards it to live
+subscribers and never stores it. Reads are not restricted: the content is
+NIP-44 encrypted to the recipient, and gating reads would require both NIP-46
+parties to authenticate with NIP-42, which common signers do not do. Residual
+risk: anyone can send kind 24133 traffic through the relay, bounded by the
+`strfry.conf` size limits; this fork has no per-IP limits.
+
+```
+nak event -k 24133 -c "test" -p <any_pubkey_hex> --sec "$(nak key generate)" "$RELAY"   # expect OK
+nak event -k 24133 -c "test" --sec "$(nak key generate)" "$RELAY"                        # expect blocked: not on write whitelist
+```
+
 ### Members source (opt-in; the dev relay only)
 
 `policy/whitelist.sh` can also admit **members**: pubkeys it fetches over HTTPS
@@ -104,6 +124,7 @@ and behaves exactly as described above, so Fly is unaffected.
 `STRFRY_ALLOWED_PUBKEYS` or in the members list. A kind 1059 gift wrap is
 accepted when it has exactly one `p` tag and that pubkey is in
 `STRFRY_ALLOWED_PUBKEYS` or in the members list (same shape rules as before).
+A kind 24133 event is accepted under the shape rule above, members or not.
 Everything else is refused with `blocked: not on write whitelist`, unchanged.
 Reads are untouched: only kinds 4 and 1059 are read-restricted.
 
