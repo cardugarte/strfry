@@ -21,8 +21,10 @@
 # (the other party). NIP-46 clients sign with a throwaway client key and the
 # remote signer may use a key that is not the member's own, so neither author
 # nor recipient can be checked against the whitelist; the shape check is all
-# the protocol allows. Kind 24133 is ephemeral, so strfry relays it to live
-# subscribers and never stores it. Size is bounded by strfry.conf
+# the protocol allows. Kind 24133 is ephemeral: strfry relays it to live
+# subscribers and keeps it only for ephemeralEventsLifetimeSeconds
+# (strfry.conf), serving it to matching REQs in that window, then deletes
+# it. Size is bounded by strfry.conf
 # (maxEventSize, maxNumTags, maxTagValSize), as for gift wraps. Reads of 24133
 # are NOT NIP-42 gated unless strfry.conf lists it in restrictedReadKinds; the
 # content is NIP-44 encrypted to the recipient. Every other kind still goes
