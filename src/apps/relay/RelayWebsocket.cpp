@@ -29,6 +29,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         uint64_t connId;
         uint64_t connectedTimestamp;
         std::string ipAddr;
+        bool counted = false;
         struct Stats {
             uint64_t bytesUp = 0;
             uint64_t bytesUpCompressed = 0;
@@ -49,6 +50,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     uWS::Hub hub;
     uWS::Group<uWS::SERVER> *hubGroup = nullptr;
     flat_hash_map<uint64_t, Connection*> connIdToConnection;
+    flat_hash_map<std::string, uint64_t> activeConnectionsPerIp;
     uint64_t nextConnectionId = 1;
     bool gracefulShutdown = false;
     uint64_t serverStart = ::time(nullptr);
@@ -98,6 +100,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                     { "max_message_length", cfg().relay__maxWebsocketPayloadSize },
                     { "max_subscriptions", cfg().relay__maxSubsPerConnection },
                     { "max_limit", cfg().relay__maxFilterLimit },
+                    { "restricted_writes", cfg().relay__writePolicy__plugin.size() > 0 },
                 }) },
             });
 
@@ -234,6 +237,11 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         std::string url = req.getUrl().toString();
 
         if (url == "/metrics") {
+            if (!cfg().relay__metrics__enabled) {
+                static const std::string notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+                res->write(notFound.data(), notFound.size());
+                return;
+            }
             auto metrics = PrometheusMetrics::getInstance().render();
             auto response = preGenerateHttpResponse("text/plain; version=0.0.4", metrics);
             res->write(response.data(), response.size());
@@ -268,6 +276,15 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
 
         if (c->ipAddr.size() == 0) c->ipAddr = ws->getAddressBytes();
 
+        bool rejectForIpCap = false;
+        if (cfg().relay__maxConnectionsPerIp > 0) {
+            auto ipKey = renderIP(c->ipAddr);
+            auto &count = activeConnectionsPerIp[ipKey];
+            count++;
+            c->counted = true;
+            if (count > cfg().relay__maxConnectionsPerIp) rejectForIpCap = true;
+        }
+
         ws->setUserData((void*)c);
         connIdToConnection.emplace(connId, c);
 
@@ -279,6 +296,13 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         ;
 
         PrometheusMetrics::getInstance().activeConnections.inc();
+
+        if (rejectForIpCap) {
+            LW << "[" << connId << "] Rejecting connection from " << renderIP(c->ipAddr)
+               << ": maxConnectionsPerIp " << cfg().relay__maxConnectionsPerIp << " exceeded";
+            ws->close(1008, "rate-limited: too many connections from your IP");
+            return;
+        }
 
         if (cfg().relay__enableTcpKeepalive) {
             int optval = 1;
@@ -303,6 +327,15 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         ;
 
         tpIngester.dispatch(connId, MsgIngester{MsgIngester::CloseConn{connId}});
+
+        if (c->counted) {
+            auto ipKey = renderIP(c->ipAddr);
+            auto it = activeConnectionsPerIp.find(ipKey);
+            if (it != activeConnectionsPerIp.end()) {
+                if (it->second <= 1) activeConnectionsPerIp.erase(it);
+                else it->second--;
+            }
+        }
 
         connIdToConnection.erase(connId);
         delete c;

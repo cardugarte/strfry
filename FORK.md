@@ -294,7 +294,13 @@ image, and a build from this branch carries the gift-wrap exemption too.
 If anything looks wrong, unset `STRFRY_MEMBERS_URL` in Coolify and redeploy: the
 relay is back to the static list.
 
-### The policy is on by default, and the entrypoint enforces it
+### Policy, NIP-11 and safety controls
+
+`limitation.restricted_writes` is advertised as `true` whenever
+`relay.writePolicy.plugin` is non-empty, and `false` when it is empty. That
+lets clients discover that writes are restricted without probing the policy.
+
+The policy is on by default, and the entrypoint enforces it
 
 `strfry.conf` ships `writePolicy.plugin = "/app/policy/whitelist.sh"`, not
 upstream's empty string, and `docker-entrypoint.sh` refuses to start when the
@@ -398,9 +404,17 @@ there; without it the event history is destroyed on every container recreate.
 `mapsize = 10995116277760` in `strfry.conf` is 10 TB of *virtual* address
 space, not disk. It does not preallocate.
 
-**`/metrics` shares the relay listener.** It must not be publicly reachable.
-This is inherited from the Fly setup, where `README.fly.md` already flags it,
-and applies equally here.
+**`/metrics` shares the relay listener.** It is off by default in this fork:
+`relay.metrics.enabled = false` makes `/metrics` answer 404. Enabling it exposes
+Prometheus counters without authentication, so do not turn it on unless the
+proxy blocks `/metrics` from the public internet.
+
+**Per-IP limits stay at 0 until `relay.realIpHeader` is configured and verified.**
+`relay.maxConnectionsPerIp` and `relay.maxEventsPerIpPerSecond` are implemented
+in this fork, but both default to 0 (unlimited). Behind Coolify's Traefik and
+Fly's proxy, strfry sees the proxy's address unless `realIpHeader` is set: with
+the limits enabled and no trusted header, every client would share one bucket
+and the first user could exhaust it for everyone.
 
 ## Migration from nostr-rs-relay
 

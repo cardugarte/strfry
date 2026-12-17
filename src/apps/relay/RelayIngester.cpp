@@ -30,6 +30,12 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             PROM_INC_CLIENT_MSG(cmd);
                             if (cfg().relay__logging__dumpInEvents) LI << "[" << msg->connId << "] dumpInEvent: " << msg->payload; 
 
+                            if (!eventRateLimiter.allow(renderIP(msg->ipAddr), cfg().relay__maxEventsPerIpPerSecond)) {
+                                sendOKResponse(msg->connId, arr[1].is_object() && arr[1].at("id").is_string() ? arr[1].at("id").get_string() : "?",
+                                               false, "rate-limited: slow down");
+                                continue;
+                            }
+
                             try {
                                 ingesterProcessEvent(txn, rsctx, msg->connId, msg->ipAddr, arr[1], writerMsgs);
                             } catch (std::exception &e) {
